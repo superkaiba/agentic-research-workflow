@@ -1,0 +1,895 @@
+"""Tests for agentic_workflow.task_workflow.
+
+Each test runs in a temporary directory that is set up as a fake repo
+(git init + minimal layout). Git commits are NOT skipped — we want the
+end-to-end behavior (git mv during set_status, etc.) under test — but
+auto-push is disabled by leaving TASK_PY_AUTO_PUSH unset.
+"""
+
+# The fixture body strings below include long lines that mirror real
+# clean-result content (Why-this-experiment Application/Decision lines
+# carry ≥40 chars of substance and tend to exceed 100 cols). Reflowing
+# them would change the markdown structure under test.
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+# ─── Fake-repo fixture ─────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def fake_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Set up tmp_path as a git repo and rebind task_workflow's resolver to
+    point at it. Returns the repo root path.
+
+    The 2026-05-25 worktree-staleness fix replaced module-level
+    ``REPO``/``TASKS_DIR``/``REGISTRY_PATH`` constants with the function
+    accessors ``repo_root()`` / ``tasks_dir()`` / ``registry_path()``
+    (with a PEP-562 attribute shim for backward compatibility — see
+    ``task_workflow.py`` header). Tests now monkeypatch the FUNCTIONS,
+    not the attributes, so every in-module call site picks up the tmp
+    repo. The branch guard inside the real ``repo_root()`` would
+    otherwise refuse to resolve from a non-``main`` development branch.
+    """
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@test.test"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=tmp_path, check=True)
+    # initial empty commit so HEAD exists
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "init"], cwd=tmp_path, check=True)
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    import agentic_workflow.task_workflow as tw
+
+    # Drop any cached resolution from a prior test so our overrides win.
+    tw.invalidate_cache()
+
+    monkeypatch.setattr(tw, "repo_root", lambda: tmp_path)
+    monkeypatch.setattr(tw, "tasks_dir", lambda: tmp_path / "tasks")
+    monkeypatch.setattr(tw, "registry_path", lambda: tmp_path / "tasks" / "REGISTRY.json")
+    # Per-test lock dir to avoid cross-talk
+    lock_dir = tmp_path / ".task-workflow"
+    monkeypatch.setattr(tw, "LOCK_DIR", lock_dir)
+    monkeypatch.setattr(tw, "LOCK_PATH", lock_dir / "lock")
+    return tmp_path, tw
+
+
+def _git_log_count(repo: Path) -> int:
+    out = subprocess.run(
+        ["git", "rev-list", "--count", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    )
+    return int(out.stdout.strip())
+
+
+# ─── Smoke: import the module ──────────────────────────────────────────────
+
+
+def test_module_imports():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    import agentic_workflow.task_workflow as tw
+
+    assert "proposed" in tw.STATUSES
+    assert "completed" in tw.STATUSES
+    assert tw.PARK_STATUS == "awaiting_promotion"
+
+
+# ─── Frontmatter parsing ──────────────────────────────────────────────────
+
+
+def test_frontmatter_roundtrip(fake_repo):
+    _, tw = fake_repo
+    text = "---\ntitle: Foo\nkind: experiment\ntags:\n  - a\n  - b\n---\nbody here\n"
+    fm, body = tw._split_frontmatter(text)
+    assert fm["title"] == "Foo"
+    assert fm["kind"] == "experiment"
+    assert fm["tags"] == ["a", "b"]
+    assert body == "body here\n"
+    rebuilt = tw._join_frontmatter(fm, body)
+    fm2, body2 = tw._split_frontmatter(rebuilt)
+    assert fm2 == fm
+    assert body2 == body
+
+
+def test_frontmatter_missing():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    import agentic_workflow.task_workflow as tw
+
+    fm, body = tw._split_frontmatter("hello no frontmatter\n")
+    assert fm == {}
+    assert body == "hello no frontmatter\n"
+
+
+# ─── create_task ──────────────────────────────────────────────────────────
+
+
+def test_create_task_basic(fake_repo):
+    repo, tw = fake_repo
+    new_id = tw.create_task(
+        tw.NewTaskRequest(kind="experiment", title="My first task", body="Goal: do X")
+    )
+    assert new_id == 1
+    task_dir = repo / "tasks" / "proposed" / "1"
+    assert task_dir.is_dir()
+    assert (task_dir / "body.md").exists()
+    assert (task_dir / "events.jsonl").exists()
+    assert (task_dir / "comments.jsonl").exists()
+    assert (task_dir / "artifacts").is_dir()
+    assert (task_dir / "plans").is_dir()
+    # Frontmatter populated
+    fm, body = tw._split_frontmatter((task_dir / "body.md").read_text())
+    assert fm["title"] == "My first task"
+    assert fm["kind"] == "experiment"
+    assert "Goal: do X" in body
+    # Registry updated
+    reg = json.loads((repo / "tasks" / "REGISTRY.json").read_text())
+    assert reg["highest_id"] == 1
+    assert reg["tasks"]["1"]["path"] == "tasks/proposed/1"
+    # Created event present
+    events = tw.list_events(1)
+    assert events[0]["kind"] == "epm:created"
+
+
+def test_create_task_increments_id(fake_repo):
+    _, tw = fake_repo
+    a = tw.create_task(tw.NewTaskRequest(kind="experiment", title="A"))
+    b = tw.create_task(tw.NewTaskRequest(kind="experiment", title="B"))
+    c = tw.create_task(tw.NewTaskRequest(kind="experiment", title="C"))
+    assert (a, b, c) == (1, 2, 3)
+
+
+def test_create_task_with_parent(fake_repo):
+    _, tw = fake_repo
+    parent = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Parent"))
+    child = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Child", parent_id=parent))
+    task = tw.get_task(child)
+    assert task["frontmatter"]["parent_id"] == parent
+
+
+# ─── Status transitions ──────────────────────────────────────────────────
+
+
+def test_set_status_moves_folder(fake_repo):
+    repo, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    old = repo / "tasks" / "proposed" / str(new_id)
+    assert old.is_dir()
+    tw.set_status(new_id, "running")
+    new = repo / "tasks" / "running" / str(new_id)
+    assert not old.exists()
+    assert new.is_dir()
+    # Registry updated
+    reg = json.loads((repo / "tasks" / "REGISTRY.json").read_text())
+    assert reg["tasks"][str(new_id)]["path"] == f"tasks/running/{new_id}"
+    # Status-changed event posted
+    events = tw.list_events(new_id)
+    assert events[-1]["kind"] == "epm:status-changed"
+    assert events[-1]["from"] == "proposed"
+    assert events[-1]["to"] == "running"
+
+
+def test_set_status_invalid_raises(fake_repo):
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    with pytest.raises(ValueError):
+        tw.set_status(new_id, "not-a-status")
+
+
+def test_set_status_idempotent(fake_repo):
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    n_before = len(tw.list_events(new_id))
+    tw.set_status(new_id, "proposed")  # no-op
+    n_after = len(tw.list_events(new_id))
+    assert n_after == n_before  # no new event when already there
+
+
+def test_set_status_commits_both_sides_of_move(fake_repo):
+    """Regression: ``set_status`` must commit BOTH the source-path deletion
+    AND the destination-path addition of its ``git mv``, so the index is
+    clean afterward. Otherwise the source-path deletion lingers as a
+    staged change and gets swept into the next unrelated ``git commit``.
+
+    Incident: 2026-05-24, tasks 382/383 source-side deletions in
+    ``tasks/proposed/`` were left staged by ``set_status proposed →
+    planning`` and got swept into commit 49e49f4a (an unrelated
+    ``.claude/agents/planner.md`` edit), under a misleading commit
+    message.
+    """
+    repo, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Move-me"))
+    tw.set_status(new_id, "planning")
+
+    # After set_status, the index must be CLEAN — no orphan staged
+    # deletion for the source path.
+    diff_cached = subprocess.run(
+        ["git", "diff", "--cached", "--name-only"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert diff_cached == "", (
+        f"set_status left orphan staged changes in the index: {diff_cached!r}. "
+        f"The source-side deletion of `git mv` was not included in the commit."
+    )
+
+    # And the HEAD commit must record BOTH sides of the move.
+    show = subprocess.run(
+        ["git", "show", "HEAD", "--name-status", "--format="],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    # Expect a delete row (D) for the source and either A (added) or R
+    # (renamed) for the destination.
+    deleted = [line for line in show if line.startswith("D\t")]
+    added_or_renamed = [line for line in show if line.startswith(("A\t", "R"))]
+    assert deleted, f"set_status commit missing source deletion: {show}"
+    assert added_or_renamed, f"set_status commit missing destination addition: {show}"
+
+
+# ─── post_event ──────────────────────────────────────────────────────────
+
+
+def test_post_event_appends(fake_repo):
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    tw.post_event(new_id, "epm:plan", by="planner", note="plan v1 written")
+    tw.post_event(new_id, "epm:plan-approved", by="user")
+    events = tw.list_events(new_id)
+    assert [e["kind"] for e in events] == ["epm:created", "epm:plan", "epm:plan-approved"]
+    assert events[1]["note"] == "plan v1 written"
+
+
+def test_post_event_oversize_note_raises(fake_repo):
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    with pytest.raises(ValueError):
+        tw.post_event(new_id, "epm:huge", note="x" * (tw.EVENT_NOTE_MAX + 1))
+
+
+def test_latest_event(fake_repo):
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    tw.post_event(new_id, "epm:plan")
+    tw.post_event(new_id, "epm:run-launched")
+    latest = tw.latest_event(new_id)
+    assert latest["kind"] == "epm:run-launched"
+    # Filter by prefix
+    plan_only = tw.latest_event(new_id, prefix="epm:plan")
+    assert plan_only["kind"] == "epm:plan"
+
+
+# ─── Body / title / tags ────────────────────────────────────────────────
+
+
+def test_set_body_preserves_frontmatter(fake_repo):
+    repo, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X", body="old body"))
+    tw.set_body(new_id, "new body")
+    fm, body = tw._split_frontmatter(
+        (repo / "tasks" / "proposed" / str(new_id) / "body.md").read_text()
+    )
+    assert fm["title"] == "X"
+    assert body == "new body\n"
+
+
+def test_set_body_snapshot_creates_original(fake_repo):
+    repo, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X", body="old body"))
+    tw.set_body(new_id, "clean-result content", snapshot_original=True)
+    orig = repo / "tasks" / "proposed" / str(new_id) / "original-body.md"
+    assert orig.exists()
+    assert "old body" in orig.read_text()
+
+
+# ─── set_body: duplicate-frontmatter strip ─────────────────────────────────
+#
+# Regression: task #389 (2026-05-26) — the analyzer wrote draft body files
+# carrying frontmatter and passed them through `task.py set-body`; the
+# canonical frontmatter prepended on top of the caller's frontmatter, and
+# body.md ended up with TWO `---...---` blocks. The dashboard parsed the
+# first as the header card and rendered the second as literal YAML at the
+# top of the visible body. `set_body()` now strips leading frontmatter
+# from the new-body content before write, idempotently.
+
+
+def _count_frontmatter_blocks(text: str) -> int:
+    """Count consecutive leading `---\\n...\\n---\\n` blocks in `text`."""
+    count = 0
+    rest = text
+    while rest.startswith("---\n"):
+        end = rest.find("\n---\n", 4)
+        if end == -1:
+            break
+        count += 1
+        rest = rest[end + len("\n---\n") :]
+    return count
+
+
+def test_set_body_strips_leading_frontmatter_in_input(fake_repo):
+    """A caller passing `---\\n...\\n---\\n<body>` produces exactly ONE
+    frontmatter block in body.md — the canonical one — not two stacked.
+    """
+    repo, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X", body="old body"))
+    body_with_fm = (
+        "---\n"
+        "title: A stale title from the caller\n"
+        "kind: something_else\n"
+        "made_up_field: caller noise\n"
+        "---\n"
+        "# Real H1 (HIGH confidence)\n\nReal body content here.\n"
+    )
+    tw.set_body(new_id, body_with_fm)
+    written = (repo / "tasks" / "proposed" / str(new_id) / "body.md").read_text()
+    assert _count_frontmatter_blocks(written) == 1
+    fm, body = tw._split_frontmatter(written)
+    # Canonical frontmatter is preserved (the original task title `"X"`),
+    # NOT replaced by the caller's "A stale title from the caller".
+    assert fm["title"] == "X"
+    assert "made_up_field" not in fm
+    # Body region starts at the H1, not at a stray `---` line.
+    assert body.lstrip().startswith("# Real H1")
+
+
+def test_set_body_no_frontmatter_unchanged(fake_repo):
+    """A caller passing plain body content (no leading `---`) still works —
+    the strip is a no-op and only the canonical frontmatter is prepended.
+    """
+    repo, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X", body="old"))
+    plain = "# Real H1 (HIGH confidence)\n\nPlain body, no frontmatter.\n"
+    tw.set_body(new_id, plain)
+    written = (repo / "tasks" / "proposed" / str(new_id) / "body.md").read_text()
+    assert _count_frontmatter_blocks(written) == 1
+    _, body = tw._split_frontmatter(written)
+    assert body.lstrip().startswith("# Real H1")
+
+
+def test_set_body_strips_multiple_stacked_frontmatter_blocks(fake_repo):
+    """Pathological: caller passes content with two stacked frontmatter
+    blocks. `set_body` strips ALL of them, leaving exactly one (the
+    canonical) frontmatter block in body.md.
+    """
+    repo, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X", body="old"))
+    pathological = (
+        "---\nfirst: block\n---\n---\nsecond: block\n---\n# H1 (HIGH confidence)\n\nBody text.\n"
+    )
+    tw.set_body(new_id, pathological)
+    written = (repo / "tasks" / "proposed" / str(new_id) / "body.md").read_text()
+    assert _count_frontmatter_blocks(written) == 1
+    _, body = tw._split_frontmatter(written)
+    assert body.lstrip().startswith("# H1")
+    assert "first: block" not in written
+    assert "second: block" not in written
+
+
+def test_set_body_strip_is_idempotent(fake_repo):
+    """Calling `set_body` twice with the same content (once with leading
+    frontmatter, once with the same content already stripped) produces
+    byte-identical body.md.
+    """
+    repo, tw = fake_repo
+    id_a = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Same", body="old"))
+    id_b = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Same", body="old"))
+    with_fm = "---\nstale: stuff\n---\n# H1 (HIGH confidence)\n\nIdentical body content here.\n"
+    stripped = "# H1 (HIGH confidence)\n\nIdentical body content here.\n"
+    tw.set_body(id_a, with_fm)
+    tw.set_body(id_b, stripped)
+    text_a = (repo / "tasks" / "proposed" / str(id_a) / "body.md").read_text()
+    text_b = (repo / "tasks" / "proposed" / str(id_b) / "body.md").read_text()
+    # Only the title frontmatter field differs (Same vs Same — actually
+    # identical), so the files MUST be byte-identical modulo task id (no
+    # id appears in body.md). They should match exactly.
+    assert text_a == text_b
+
+
+def test_strip_leading_frontmatter_blocks_unit():
+    """Direct unit test on the private helper — covers the no-frontmatter,
+    one-block, two-block, and malformed-block cases."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from agentic_workflow.task_workflow import _strip_leading_frontmatter_blocks as strip
+
+    assert strip("plain body\n") == "plain body\n"
+    assert strip("# H1\n\nbody\n") == "# H1\n\nbody\n"
+    assert strip("---\nfoo: bar\n---\nbody\n") == "body\n"
+    # Stacked blocks
+    assert strip("---\na: 1\n---\n---\nb: 2\n---\nbody\n") == "body\n"
+    # Malformed leading block (no closing `---`) is left alone
+    assert strip("---\nfoo: bar\nno closing\n# H1\n") == "---\nfoo: bar\nno closing\n# H1\n"
+    # Leading blank lines after stripping are dropped
+    assert strip("---\nfoo: bar\n---\n\n\n# H1\n") == "# H1\n"
+    # Idempotence: stripping an already-stripped string is a no-op
+    once = strip("---\nfoo: bar\n---\nbody\n")
+    twice = strip(once)
+    assert once == twice
+
+
+def test_set_title_updates_registry(fake_repo):
+    repo, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Old"))
+    tw.set_title(new_id, "New title")
+    reg = json.loads((repo / "tasks" / "REGISTRY.json").read_text())
+    assert reg["tasks"][str(new_id)]["title"] == "New title"
+
+
+def test_add_remove_tag(fake_repo):
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    tw.add_tag(new_id, "qwen-7b")
+    tw.add_tag(new_id, "qwen-7b")  # dedup
+    tw.add_tag(new_id, "lang-inv")
+    task = tw.get_task(new_id)
+    assert task["frontmatter"]["tags"] == ["qwen-7b", "lang-inv"]
+    tw.remove_tag(new_id, "qwen-7b")
+    task = tw.get_task(new_id)
+    assert task["frontmatter"]["tags"] == ["lang-inv"]
+
+
+# ─── Plans ────────────────────────────────────────────────────────────────
+
+
+def test_new_plan_version_versions_and_symlinks(fake_repo):
+    repo, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    v1 = tw.new_plan_version(new_id, "plan v1 content")
+    v2 = tw.new_plan_version(new_id, "plan v2 content")
+    v3 = tw.new_plan_version(new_id, "plan v3 content")
+    assert (v1, v2, v3) == (1, 2, 3)
+    plans_dir = repo / "tasks" / "proposed" / str(new_id) / "plans"
+    assert (plans_dir / "v1.md").read_text().strip() == "plan v1 content"
+    assert (plans_dir / "v3.md").read_text().strip() == "plan v3 content"
+    # Symlink points to latest
+    assert (plans_dir / "plan.md").is_symlink()
+    assert (plans_dir / "plan.md").resolve() == (plans_dir / "v3.md").resolve()
+
+
+# ─── Promotion ───────────────────────────────────────────────────────────
+
+
+def test_promote_requires_awaiting_promotion(fake_repo):
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    with pytest.raises(RuntimeError):
+        tw.promote(new_id, "useful")
+
+
+def test_promote_useful(fake_repo):
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    tw.set_status(new_id, "awaiting_promotion")
+    new_path = tw.promote(new_id, "useful")
+    assert "completed" in str(new_path)
+    task = tw.get_task(new_id)
+    assert task["status"] == "completed"
+    assert task["frontmatter"]["classification"] == "useful"
+    # Both epm:promoted and epm:status-changed (to completed) appended
+    kinds = [e["kind"] for e in tw.list_events(new_id)]
+    assert "epm:promoted" in kinds
+    assert kinds[-1] == "epm:status-changed"
+
+
+def test_promote_invalid_verdict(fake_repo):
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    tw.set_status(new_id, "awaiting_promotion")
+    with pytest.raises(ValueError):
+        tw.promote(new_id, "maybe")
+
+
+# ─── Queries ──────────────────────────────────────────────────────────────
+
+
+def test_list_by_status(fake_repo):
+    _, tw = fake_repo
+    a = tw.create_task(tw.NewTaskRequest(kind="experiment", title="A"))
+    b = tw.create_task(tw.NewTaskRequest(kind="experiment", title="B"))
+    tw.set_status(a, "running")
+    rows = tw.list_by_status("proposed")
+    assert {r["id"] for r in rows} == {b}
+    rows = tw.list_by_status("running")
+    assert {r["id"] for r in rows} == {a}
+
+
+def test_find_task_path(fake_repo):
+    repo, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    path = tw.find_task_path(new_id)
+    assert path == repo / "tasks" / "proposed" / str(new_id)
+
+
+def test_find_task_path_missing(fake_repo):
+    _, tw = fake_repo
+    with pytest.raises(FileNotFoundError):
+        tw.find_task_path(99999)
+
+
+# ─── Audit ────────────────────────────────────────────────────────────────
+
+
+def test_audit_clean(fake_repo):
+    _, tw = fake_repo
+    tw.create_task(tw.NewTaskRequest(kind="experiment", title="A"))
+    tw.create_task(tw.NewTaskRequest(kind="experiment", title="B"))
+    assert tw.audit() == []
+
+
+def test_audit_detects_orphan_dir(fake_repo):
+    repo, tw = fake_repo
+    tw.create_task(tw.NewTaskRequest(kind="experiment", title="A"))
+    # Create a task folder on disk WITHOUT registering
+    orphan = repo / "tasks" / "proposed" / "9999"
+    orphan.mkdir(parents=True)
+    (orphan / "body.md").write_text("---\ntitle: orphan\n---\n")
+    problems = tw.audit()
+    assert any("9999" in p for p in problems)
+
+
+# ─── Comments ────────────────────────────────────────────────────────────
+
+
+def test_append_comment_sequential_ids(fake_repo):
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    c1 = tw.append_comment(new_id, author="mentor", kind="question", body="why X?")
+    c2 = tw.append_comment(
+        new_id, author="claude", kind="answer", body="because Y", in_reply_to=c1["id"]
+    )
+    assert c1["id"] == "c001"
+    assert c2["id"] == "c002"
+    assert c2["in_reply_to"] == "c001"
+
+
+def test_append_comment_unknown_kind(fake_repo):
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    with pytest.raises(ValueError):
+        tw.append_comment(new_id, author="x", kind="unknown-kind", body="...")
+
+
+# ─── Locking — multiple ops serialize without breaking ──────────────────
+
+
+def test_back_to_back_mutations_commit_cleanly(fake_repo):
+    repo, tw = fake_repo
+    n_commits_before = _git_log_count(repo)
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+    tw.post_event(new_id, "epm:plan", by="planner")
+    tw.set_status(new_id, "planning")
+    tw.set_title(new_id, "X renamed")
+    tw.set_status(new_id, "awaiting_promotion")
+    tw.promote(new_id, "useful")
+    # Should have N commits (one per op) on top of the initial commit
+    n_commits_after = _git_log_count(repo)
+    assert n_commits_after > n_commits_before
+    # Final state consistent
+    assert tw.audit() == []
+    final = tw.get_task(new_id)
+    assert final["status"] == "completed"
+    assert final["frontmatter"]["classification"] == "useful"
+
+
+def test_commit_does_not_sweep_unrelated_staged_files(fake_repo):
+    """Regression: ``_git_commit`` must commit ONLY the paths it was asked to,
+    even when other files are staged in the index by a parallel agent.
+
+    Prior behavior used bare ``git commit -m <msg>``, which captures the entire
+    index. A parallel workflow-improver agent (or user) with staged work would
+    have those changes silently swept into a task.py marker commit and
+    re-attributed under an unrelated task's message. Fix is ``commit --only --
+    <paths>`` plus narrowing the early-return ``diff --cached --quiet`` check
+    to the same paths.
+    """
+    repo, tw = fake_repo
+
+    # Simulate a parallel agent's uncommitted, staged work.
+    unrelated_a = repo / "unrelated_agent_work_a.txt"
+    unrelated_a.write_text("agent A scratch\n")
+    unrelated_b = repo / ".claude" / "unrelated_agent_work_b.md"
+    unrelated_b.parent.mkdir(parents=True, exist_ok=True)
+    unrelated_b.write_text("agent B scratch\n")
+    subprocess.run(
+        ["git", "add", "unrelated_agent_work_a.txt", ".claude/unrelated_agent_work_b.md"],
+        cwd=repo,
+        check=True,
+    )
+
+    n_commits_before = _git_log_count(repo)
+
+    # Run a task.py operation that triggers _git_commit.
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+
+    # task.py committed exactly once.
+    assert _git_log_count(repo) == n_commits_before + 1
+
+    # The commit's changed-file list must NOT mention the unrelated staged files.
+    show = subprocess.run(
+        ["git", "show", "HEAD", "--name-only", "--format="],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    show = [s for s in show if s.strip()]
+    assert "unrelated_agent_work_a.txt" not in show, (
+        f"task.py commit swept in an unrelated staged file. Files in HEAD: {show}"
+    )
+    assert ".claude/unrelated_agent_work_b.md" not in show, (
+        f"task.py commit swept in an unrelated staged file. Files in HEAD: {show}"
+    )
+    # Every committed path should live under tasks/.
+    assert all(s.startswith("tasks/") for s in show), (
+        f"task.py commit reached outside tasks/. Files in HEAD: {show}"
+    )
+
+    # The unrelated files must still be staged and unchanged in the working tree.
+    diff_cached = subprocess.run(
+        ["git", "diff", "--cached", "--name-only"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert "unrelated_agent_work_a.txt" in diff_cached
+    assert ".claude/unrelated_agent_work_b.md" in diff_cached
+    assert new_id is not None
+
+
+def test_commit_early_return_ignores_unrelated_staged_files(fake_repo):
+    """Regression: when the paths task.py wants to commit are already at the
+    committed state, ``_git_commit`` must early-return — even if OTHER files
+    are staged in the index. Prior bare ``diff --cached --quiet`` would see
+    the unrelated staged work, miss the early-return, and create a phantom
+    commit (re-committing the same task state under a new SHA).
+    """
+    repo, tw = fake_repo
+
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="X"))
+
+    # Stage unrelated work AFTER creating the task; the next set_status to the
+    # current status should be idempotent and produce no new commit, but the
+    # unrelated staged work would have tricked the old early-return check.
+    unrelated = repo / "scratch.txt"
+    unrelated.write_text("scratch\n")
+    subprocess.run(["git", "add", "scratch.txt"], cwd=repo, check=True)
+
+    n_commits_before = _git_log_count(repo)
+
+    # Idempotent set_status — task is already in 'proposed'.
+    tw.set_status(new_id, "proposed")
+
+    # No new commit should have been created.
+    assert _git_log_count(repo) == n_commits_before, (
+        "task.py created a phantom commit when target paths were unchanged but "
+        "unrelated files were staged."
+    )
+    # The unrelated file is still staged.
+    diff_cached = subprocess.run(
+        ["git", "diff", "--cached", "--name-only"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert "scratch.txt" in diff_cached
+
+
+def test_set_goal_writes_frontmatter_and_h2(fake_repo):
+    """set_goal updates frontmatter `goal:` AND injects a `## Goal` H2."""
+    _, tw = fake_repo
+    new_id = tw.create_task(
+        tw.NewTaskRequest(kind="experiment", title="Goal test", body="# Goal test\n\nbody here\n")
+    )
+    changed = tw.set_goal(new_id, "Measure persona collapse under fine-tuning", by="user")
+    assert changed is True
+    task = tw.get_task(new_id)
+    assert task["frontmatter"]["goal"] == "Measure persona collapse under fine-tuning"
+    assert "## Goal" in task["body"]
+    assert "Measure persona collapse under fine-tuning" in task["body"]
+    # Pre-existing "body here" content is preserved below the Goal block.
+    assert "body here" in task["body"]
+
+
+def test_set_goal_emits_marker(fake_repo):
+    """set_goal posts a single epm:goal-updated v1 marker carrying from/to/by."""
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Goal marker test"))
+    tw.set_goal(new_id, "First goal sentence", by="user")
+    markers = [e for e in tw.list_events(new_id) if e["kind"] == "epm:goal-updated"]
+    assert len(markers) == 1
+    m = markers[0]
+    assert m["version"] == 1
+    assert m["by"] == "user"
+    assert m["from"] is None  # no prior goal
+    assert m["to"] == "First goal sentence"
+
+
+def test_set_goal_idempotent_no_op(fake_repo):
+    """Re-applying the same goal is a no-op: no new marker, no commit."""
+    repo, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Idem"))
+    tw.set_goal(new_id, "Sticky goal", by="user")
+    n_events_after_first = len(tw.list_events(new_id))
+    n_commits_after_first = _git_log_count(repo)
+    # Same goal value -> changed=False, no marker, no commit
+    changed = tw.set_goal(new_id, "Sticky goal", by="user")
+    assert changed is False
+    assert len(tw.list_events(new_id)) == n_events_after_first
+    assert _git_log_count(repo) == n_commits_after_first
+
+
+def test_set_goal_refinement_emits_second_marker(fake_repo):
+    """Changing the goal emits a second marker with the prior `from:` value."""
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Refine"))
+    tw.set_goal(new_id, "Initial goal", by="user")
+    tw.set_goal(new_id, "Refined goal", by="clarifier", reason="clarifier sharpening")
+    markers = [e for e in tw.list_events(new_id) if e["kind"] == "epm:goal-updated"]
+    assert len(markers) == 2
+    assert markers[0]["from"] is None and markers[0]["to"] == "Initial goal"
+    assert markers[1]["from"] == "Initial goal" and markers[1]["to"] == "Refined goal"
+    assert markers[1]["by"] == "clarifier"
+    assert markers[1]["reason"] == "clarifier sharpening"
+
+
+def test_set_goal_rejects_empty(fake_repo):
+    """Empty / whitespace-only goal raises ValueError."""
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Empty goal"))
+    with pytest.raises(ValueError):
+        tw.set_goal(new_id, "   ", by="user")
+    with pytest.raises(ValueError):
+        tw.set_goal(new_id, "", by="user")
+
+
+def test_set_goal_rejects_invalid_by(fake_repo):
+    """`by` must be one of user|clarifier|planner."""
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="By"))
+    with pytest.raises(ValueError):
+        tw.set_goal(new_id, "g", by="critic")  # critics are explicitly forbidden
+    with pytest.raises(ValueError):
+        tw.set_goal(new_id, "g", by="analyzer")
+
+
+def test_set_goal_normalizes_multiline_whitespace(fake_repo):
+    """set_goal collapses internal whitespace so a multi-line input becomes
+    a single sentence in BOTH the frontmatter scalar and the body H2 block.
+
+    Regression: bare `.strip()` only trimmed edges, so newlines / tabs /
+    runs of spaces survived. A multi-paragraph Goal then became an
+    orphan-paragraph trap because `_inject_or_replace_goal_h2` only
+    refreshes the first paragraph after `## Goal`, leaving stale text in
+    the body on the next refinement. Reviewer flag M1.
+    """
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Multiline goal"))
+
+    multi = "First sentence\n\nSecond paragraph that should NOT exist\nthird line"
+    tw.set_goal(new_id, multi, by="user")
+
+    # Frontmatter is a single-line scalar.
+    fm, body = tw._read_body(tw.find_task_path(new_id) / "body.md")
+    expected = "First sentence Second paragraph that should NOT exist third line"
+    assert fm["goal"] == expected, f"frontmatter goal not normalized: {fm['goal']!r}"
+
+    # Body's ## Goal block has the header, a blank line, then exactly one
+    # non-empty line carrying the normalized goal — no orphan paragraphs.
+    lines = body.splitlines()
+    goal_idx = lines.index("## Goal")
+    assert lines[goal_idx + 1] == "", f"missing blank after ## Goal: {lines[goal_idx + 1]!r}"
+    assert lines[goal_idx + 2] == expected, f"goal body not normalized: {lines[goal_idx + 2]!r}"
+    # The next line is either blank (separator before the next section) or the
+    # end of the body — but it must NOT be more goal-text-paragraph content.
+    if goal_idx + 3 < len(lines):
+        assert lines[goal_idx + 3] == "" or lines[goal_idx + 3].startswith(("#", "<")), (
+            f"orphan content after goal: {lines[goal_idx + 3]!r}"
+        )
+
+    # Refining replaces cleanly — no orphan paragraphs left from the multi-line.
+    tw.set_goal(new_id, "Refined goal", by="planner")
+    _, body2 = tw._read_body(tw.find_task_path(new_id) / "body.md")
+    assert "Second paragraph that should NOT exist" not in body2
+    assert "third line" not in body2
+    assert "Refined goal" in body2
+
+
+def test_set_goal_normalizes_tabs_and_extra_spaces(fake_repo):
+    """set_goal collapses tabs and runs of internal spaces too."""
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Whitespace"))
+
+    tw.set_goal(new_id, "  foo\tbar    baz   ", by="user")
+
+    fm, _ = tw._read_body(tw.find_task_path(new_id) / "body.md")
+    assert fm["goal"] == "foo bar baz"
+
+
+def test_set_goal_rejects_whitespace_only_multiline(fake_repo):
+    """A goal that is empty AFTER normalization (e.g. only newlines and
+    spaces) still raises ValueError — the normalization must not allow
+    blank goals to slip through.
+    """
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Blank"))
+    with pytest.raises(ValueError):
+        tw.set_goal(new_id, "\n\n  \t  \n", by="user")
+
+
+def test_create_task_with_goal_kwarg_for_experiment(fake_repo):
+    """NewTaskRequest.goal is honored when kind=experiment at creation time."""
+    _, tw = fake_repo
+    new_id = tw.create_task(
+        tw.NewTaskRequest(
+            kind="experiment",
+            title="Created with goal",
+            body="# Created with goal\n",
+            goal="Initial goal at creation",
+        )
+    )
+    task = tw.get_task(new_id)
+    assert task["frontmatter"]["goal"] == "Initial goal at creation"
+    assert "## Goal" in task["body"]
+
+
+def test_create_task_with_goal_kwarg_ignored_for_infra(fake_repo):
+    """NewTaskRequest.goal is silently ignored when kind != experiment."""
+    _, tw = fake_repo
+    new_id = tw.create_task(
+        tw.NewTaskRequest(
+            kind="infra",
+            title="Infra task with stray goal",
+            body="# infra\n",
+            goal="this should be ignored",
+        )
+    )
+    task = tw.get_task(new_id)
+    assert task["frontmatter"].get("goal") is None
+    assert "## Goal" not in task["body"]
+
+
+def test_get_goal_returns_current_value(fake_repo):
+    """get_goal returns the on-disk frontmatter goal (or None)."""
+    _, tw = fake_repo
+    new_id = tw.create_task(tw.NewTaskRequest(kind="experiment", title="Get goal"))
+    assert tw.get_goal(new_id) is None
+    tw.set_goal(new_id, "Visible via get_goal", by="user")
+    assert tw.get_goal(new_id) == "Visible via get_goal"
+
+
+def test_set_goal_preserves_body_after_goal_block(fake_repo):
+    """Refining the Goal must NOT swallow content following the Goal section."""
+    _, tw = fake_repo
+    new_id = tw.create_task(
+        tw.NewTaskRequest(
+            kind="experiment",
+            title="Preserve",
+            body="# Preserve\n\nfirst pre-goal paragraph\n",
+            goal="G1",
+        )
+    )
+    tw.set_goal(new_id, "G2 refined", by="planner")
+    task = tw.get_task(new_id)
+    assert "first pre-goal paragraph" in task["body"]
+    assert "G2 refined" in task["body"]
+    # Old goal text must NOT linger after refinement.
+    assert "G1" not in task["body"]
+
+
+def test_registry_denormalizes_goal(fake_repo):
+    """REGISTRY.json entries pick up the `goal` field for cheap querying."""
+    repo, tw = fake_repo
+    new_id = tw.create_task(
+        tw.NewTaskRequest(kind="experiment", title="Reg goal", goal="Registry-visible goal")
+    )
+    reg = json.loads((repo / "tasks" / "REGISTRY.json").read_text())
+    assert reg["tasks"][str(new_id)]["goal"] == "Registry-visible goal"

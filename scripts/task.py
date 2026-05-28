@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+"""task.py — CLI for the repo-native task workflow.
+
+Drop-in API-compatible replacement for scripts/sagan_state.py. Same
+subcommand surface, same flags. All state lives in `tasks/` instead of
+Sagan's Postgres.
+
+Subcommands (see `task.py --help`):
+
+    view <N>
+    new --kind <k> --title "..." [--body|--body-file ...] [--goal "..."] [--parent N]
+        [--status proposed]
+    set-status <N> <status> [--note ...]
+    post-marker <N> <marker> [--note ...]              # alias: post-event
+    list-by-status [--status ...] [--limit N]
+    list-markers <N> [--prefix epm:] [--json]
+    latest-marker <N>                                  # alias: latest-event
+    set-body <N> --body "..." | --file path           # snapshots old → original-body.md
+    set-title <N> "..."
+    set-goal <N> "..." [--by user|clarifier|planner] [--reason ...]
+    set-clean-result <N>
+    add-tag <N> <tag>
+    remove-tag <N> <tag>
+    promote <N> useful|not-useful
+    new-plan-version <N> --file path
+    find <N>
+    tasks-dir
+    audit
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import sys
+from pathlib import Path
+
+# Make the package importable without `uv run` plumbing.
+_HERE = Path(__file__).resolve().parent
+_REPO_ROOT = _HERE.parent
+_SRC = _REPO_ROOT / "src"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+
+from agentic_workflow.task_workflow import (  # noqa: E402
+    STATUSES,
+    NewTaskRequest,
+    add_tag,
+    audit,
+    create_task,
+    find_task_path,
+    get_task,
+    latest_event,
+    list_by_status,
+    list_events,
+    new_plan_version,
+    post_event,
+    promote,
+    remove_tag,
+    set_body,
+    set_clean_result,
+    set_goal,
+    set_status,
+    set_title,
+    tasks_dir,
+)
+
+# ─── Subcommand handlers ──────────────────────────────────────────────────
+
+
+def cmd_view(args: argparse.Namespace) -> None:
+    task = get_task(args.number)
+    events = list_events(task["id"])
+    goal_value = task["frontmatter"].get("goal")
+    goal_value = goal_value.strip() if isinstance(goal_value, str) and goal_value.strip() else None
+    if args.json:
+        payload = {
+            "id": task["id"],
+            "path": task["path"],
+            "status": task["status"],
+            "goal": goal_value,
+            "frontmatter": task["frontmatter"],
+            "body": task["body"],
+            "events": events,
+            "n_events": len(events),
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+    if args.rich:
+        _print_rich_view(task, events)
+        return
+    print(f"# task #{task['id']} — {task['frontmatter'].get('title', '')}")
+    print(f"  path:    {task['path']}")
+    print(f"  status:  {task['status']}")
+    print(f"  kind:    {task['frontmatter'].get('kind', '')}")
+    print(f"  tags:    {task['frontmatter'].get('tags') or []}")
+    parent = task["frontmatter"].get("parent_id")
+    if parent:
+        print(f"  parent:  #{parent}")
+    print(f"  clean-result: {bool(task['frontmatter'].get('has_clean_result'))}")
+    if goal_value:
+        print(f"  goal:    {goal_value}")
+    print()
+    print(f"## Last {min(10, len(events))} events of {len(events)}")
+    for ev in events[-10:]:
+        note = ev.get("note", "")
+        note = (note[:80] + "…") if len(note) > 80 else note
+        print(f"  {ev['ts']}  {ev['kind']:30s}  {note}")
+
+
+def _print_rich_view(task: dict, events: list[dict]) -> None:
+    """Terminal-friendly one-page summary (≤60 lines) for `view --rich <N>`.
+
+    Sections (in order):
+      1. Status         — canonical status from the parent folder.
+      2. Frontmatter    — key/value block from body.md frontmatter.
+      3. Body excerpt   — first 30 lines of the body.
+      4. Last 5 events  — most recent rows from events.jsonl.
+      5. Latest reviewer verdict (optional) — most recent
+         `epm:clean-result-critique` marker's verdict line.
+
+    Designed to fit in one terminal screen without scrolling. Truncates
+    notes to keep within ~60 lines total.
+    """
+    fm = task["frontmatter"]
+    print(f"# task #{task['id']} — {fm.get('title', '')}")
+    print()
+    # 1. Status
+    print(f"Status: {task['status']}")
+    print(f"  path: {task['path']}")
+    print()
+    # 2. Frontmatter (key fields only — exclude the bulky `title` we already
+    # printed and any nested structures that would overflow).
+    print("Frontmatter:")
+    for key in ("kind", "parent_id", "tags", "has_clean_result", "classification", "created_at"):
+        if key in fm and fm[key] not in (None, [], ""):
+            print(f"  {key}: {fm[key]}")
+    print()
+    # 3. Body excerpt — first 30 lines.
+    body_lines = task["body"].splitlines()
+    excerpt = body_lines[:30]
+    print(f"Body excerpt ({len(excerpt)} of {len(body_lines)} lines):")
+    for line in excerpt:
+        # Truncate any one body line to ~110 chars so we don't blow up.
+        print(f"  {line[:110]}")
+    print()
+    # 4. Last 5 events.
+    last_n = min(5, len(events))
+    print(f"Last {last_n} events (of {len(events)}):")
+    for ev in events[-5:]:
+        note = ev.get("note", "")
+        # First line of note, truncated.
+        first_line = note.splitlines()[0] if note else ""
+        first_line = (first_line[:80] + "…") if len(first_line) > 80 else first_line
+        print(f"  {ev['ts']}  {ev['kind']:30s}  {first_line}")
+    # 5. Latest reviewer verdict (optional).
+    critique_events = [e for e in events if e["kind"] == "epm:clean-result-critique"]
+    if critique_events:
+        latest = critique_events[-1]
+        note = latest.get("note", "")
+        # Find the first line that contains a verdict marker.
+        verdict_line = ""
+        for line in note.splitlines():
+            stripped = line.strip()
+            if stripped and (
+                "verdict" in stripped.lower()
+                or stripped.startswith("Round ")
+                or "PASS" in stripped
+                or "FAIL" in stripped
+            ):
+                verdict_line = stripped
+                break
+        if not verdict_line:
+            verdict_line = note.splitlines()[0] if note else "(no note)"
+        verdict_line = (verdict_line[:90] + "…") if len(verdict_line) > 90 else verdict_line
+        print()
+        print(f"Latest reviewer verdict: {verdict_line}")
+
+
+def cmd_create(args: argparse.Namespace) -> None:
+    body = ""
+    if args.body:
+        body = args.body
+    elif args.body_file:
+        body = Path(args.body_file).read_text()
+    goal_value: str | None = (args.goal or "").strip() or None
+    if goal_value and args.kind != "experiment":
+        print(
+            f"warning: --goal is only honored for kind=experiment "
+            f"(got kind={args.kind!r}); ignoring.",
+            file=sys.stderr,
+        )
+        goal_value = None
+    req = NewTaskRequest(
+        kind=args.kind,
+        title=args.title,
+        body=body,
+        parent_id=args.parent,
+        tags=list(args.tag) if args.tag else None,
+        status=args.status,
+        goal=goal_value,
+    )
+    new_id = create_task(req)
+    print(f"#{new_id}")
+
+
+def cmd_set_goal(args: argparse.Namespace) -> None:
+    changed = set_goal(args.number, args.goal, by=args.by, reason=args.reason)
+    if changed:
+        print(f"ok — goal updated for #{args.number} (by={args.by})")
+    else:
+        print(f"ok — goal unchanged for #{args.number} (idempotent no-op)")
+
+
+def _status_error_message(bad_status: str) -> str:
+    """Build a helpful 'did you mean ...?' error for an invalid status value.
+
+    argparse `choices=` rejects with a bare 'invalid choice' dump that
+    callers have repeatedly misread (inventing statuses like 'uploading' /
+    'api'). This guides them to the closest valid enum member and lists the
+    full enum. Returns the message string; the caller raises SystemExit.
+    """
+    suggestions = difflib.get_close_matches(bad_status, STATUSES, n=1, cutoff=0.4)
+    lines = [f"task.py set-status: invalid status {bad_status!r}."]
+    if suggestions:
+        lines.append(f"  did you mean {suggestions[0]!r}?")
+    lines.append("  valid statuses: " + ", ".join(STATUSES))
+    return "\n".join(lines)
+
+
+def cmd_set_status(args: argparse.Namespace) -> None:
+    if args.status not in STATUSES:
+        raise SystemExit(_status_error_message(args.status))
+    path = set_status(args.number, args.status, note=args.note)
+    print(str(path.relative_to(path.parents[2])))  # tasks/<status>/<id>
+
+
+def cmd_post_event(args: argparse.Namespace) -> None:
+    payload = post_event(
+        args.number,
+        args.marker,
+        version=args.version,
+        by=args.by,
+        note=args.note,
+    )
+    print(json.dumps(payload, indent=2))
+
+
+def cmd_list_by_status(args: argparse.Namespace) -> None:
+    if args.status:
+        rows = list_by_status(args.status, limit=args.limit)
+    else:
+        rows = []
+        for status in STATUSES:
+            rows.extend(list_by_status(status, limit=args.limit))
+            if len(rows) >= args.limit:
+                rows = rows[: args.limit]
+                break
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    print(f"{'ID':>5}  {'STATUS':<22}  {'KIND':<12}  TITLE")
+    for row in rows:
+        print(f"{row['id']:>5}  {row['status']:<22}  {row['kind']:<12}  {row['title']}")
+
+
+def cmd_list_clean_results(args: argparse.Namespace) -> None:
+    """List clean results — tasks the user has promoted from awaiting_promotion.
+
+    Default filter: `classification ∈ {useful, not-useful}`. Tasks with
+    `has_clean_result=true` but no classification are still pending
+    promotion and don't count as clean results. Pass `--include-pending`
+    to surface those too. `--useful-only` drops `not-useful` rows.
+    Substring `--search` matches title + body, case-insensitive.
+    """
+    rows: list[dict[str, object]] = []
+    needle = (args.search or "").strip().lower() or None
+    for status in STATUSES:
+        for row in list_by_status(status, limit=10_000):
+            if not row.get("has_clean_result"):
+                continue
+            task_dir = find_task_path(row["id"])
+            body_path = task_dir / "body.md"
+            try:
+                body_path.read_text()
+            except FileNotFoundError:
+                continue
+            # Parse classification + promoted_at from frontmatter.
+            from agentic_workflow.task_workflow import _read_body
+
+            fm, body_only = _read_body(body_path)
+            classification = fm.get("classification") or "pending"
+            if classification not in ("useful", "not-useful", "pending"):
+                classification = "pending"
+            if classification == "pending" and not args.include_pending:
+                continue
+            if args.useful_only and classification != "useful":
+                continue
+            promoted_at = fm.get("promoted_at") or ""
+            date = (promoted_at[:10] if promoted_at else "") or body_path.stat().st_mtime
+            if needle:
+                hay = f"{row['title']}\n{body_only}".lower()
+                if needle not in hay:
+                    continue
+            rows.append(
+                {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "kind": row["kind"],
+                    "status": row["status"],
+                    "classification": classification,
+                    "promoted_at": promoted_at,
+                    "date": date if isinstance(date, str) else "",
+                }
+            )
+    # Newest first by promoted_at when present.
+    rows.sort(key=lambda r: r.get("promoted_at") or "", reverse=True)
+    if args.limit:
+        rows = rows[: args.limit]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    print(f"{'ID':>5}  {'CLASS':<11}  {'DATE':<10}  TITLE")
+    for r in rows:
+        cls = str(r.get("classification") or "")
+        date = str(r.get("promoted_at") or "")[:10]
+        print(f"{r['id']:>5}  {cls:<11}  {date:<10}  {r['title']}")
+
+
+def cmd_list_markers(args: argparse.Namespace) -> None:
+    events = list_events(args.number)
+    if args.prefix:
+        events = [e for e in events if e["kind"].startswith(args.prefix)]
+    if args.json:
+        print(json.dumps(events, indent=2))
+        return
+    for ev in events:
+        note = ev.get("note", "")
+        note = (note[:80] + "…") if len(note) > 80 else note
+        print(f"{ev['ts']}  {ev['kind']:30s}  {note}")
+
+
+def cmd_latest_marker(args: argparse.Namespace) -> None:
+    ev = latest_event(args.number, prefix=args.prefix)
+    if ev is None:
+        print("(no events)")
+        return
+    print(json.dumps(ev, indent=2))
+
+
+_SET_BODY_MIN_CHARS = 500
+_SET_BODY_STUB_TOKENS = {"placeholder", "tbd", "todo", "stub"}
+
+
+def _assert_body_nontrivial(text: str, *, source: str) -> None:
+    """Refuse to write an obviously broken body to body.md via the CLI.
+
+    Defense-in-depth against the cache → body.md silent-handoff failure
+    (incident: task #385, 2026-05-25 — analyzer exited between cache-write
+    and set-body, leaving body.md reading literally `placeholder` for ~26h
+    while `has_clean_result=true`). Two checks:
+      - length ≥ MIN_BODY_CHARS (500) chars
+      - body is not a literal stub token (placeholder / tbd / todo / stub)
+
+    The H1 check that the round-1 version imposed has been DROPPED — many
+    legitimate non-clean-result bodies (proposed-task auto-drafts, idea
+    captures, clarifier "fold answers into body" output) start with `##`
+    rather than `# <title>` and would have been spuriously rejected.
+
+    The check is on the CLI path only — the library `set_body()` function
+    is unchanged, so internal callers (creation-time stubs, tests, the
+    snapshot path) keep working. CLI users can bypass with `--allow-stub`
+    when they intentionally need to write a short body. The shape-
+    specific guarantees (four required H2s, H1 with confidence tag) for
+    promoted clean-result bodies live in `scripts/verify_task_body.py`,
+    which the analyzer's Step 6 pre-flight + post-flight grep gates run
+    on either side of the cache → body.md handoff.
+    """
+    if len(text) < _SET_BODY_MIN_CHARS:
+        raise SystemExit(
+            f"set-body: source ({source}) is suspiciously short "
+            f"({len(text)} chars; floor is {_SET_BODY_MIN_CHARS}). "
+            "Real bodies are ≥ 500 chars. "
+            "If you really mean to write a stub, pass --allow-stub."
+        )
+    if text.strip().casefold() in _SET_BODY_STUB_TOKENS:
+        raise SystemExit(
+            f"set-body: source ({source}) is a literal stub token "
+            f"({text.strip()!r}). Defense-in-depth against the cache → "
+            "body.md silent-handoff failure (incident: task #385, "
+            "2026-05-25). If you really mean to write a stub, pass "
+            "--allow-stub."
+        )
+
+
+def cmd_set_body(args: argparse.Namespace) -> None:
+    """CLI handler for `task.py set-body <N> [--body|--file|stdin] [--snapshot] [--allow-stub]`.
+
+    Reads the new body from one of three sources (--body string, --file
+    path, or stdin), runs the non-trivial-body assertion via
+    `_assert_body_nontrivial` unless `--allow-stub` is passed, then
+    delegates to the library `set_body()` for the actual write +
+    flock + commit.
+    """
+    if args.body is not None:
+        new_body = args.body
+        source = "<--body string>"
+    elif args.file:
+        new_body = Path(args.file).read_text()
+        source = args.file
+    else:
+        new_body = sys.stdin.read()
+        source = "<stdin>"
+    if not args.allow_stub:
+        _assert_body_nontrivial(new_body, source=source)
+    set_body(args.number, new_body, snapshot_original=args.snapshot)
+    print("ok")
+
+
+def cmd_set_title(args: argparse.Namespace) -> None:
+    set_title(args.number, args.title)
+    print("ok")
+
+
+def cmd_set_clean_result(args: argparse.Namespace) -> None:
+    set_clean_result(args.number, value=not args.unset)
+    print("ok")
+
+
+def cmd_add_tag(args: argparse.Namespace) -> None:
+    add_tag(args.number, args.tag)
+    print("ok")
+
+
+def cmd_remove_tag(args: argparse.Namespace) -> None:
+    remove_tag(args.number, args.tag)
+    print("ok")
+
+
+def cmd_promote(args: argparse.Namespace) -> None:
+    new_path = promote(args.number, args.verdict)
+    print(str(new_path))
+
+
+def cmd_new_plan_version(args: argparse.Namespace) -> None:
+    plan_md = Path(args.file).read_text() if args.file else sys.stdin.read()
+    v = new_plan_version(args.number, plan_md)
+    rel = f"tasks/<status>/{args.number}/plans/v{v}.md"
+    print(f"Plan v{v} written → https://your-dashboard.example.com/tasks/{args.number}/plan")
+    print(f"  ({rel})", file=sys.stderr)
+
+
+def cmd_find(args: argparse.Namespace) -> None:
+    path = find_task_path(args.number)
+    print(str(path))
+
+
+def cmd_tasks_dir(_args: argparse.Namespace) -> None:
+    """Print the absolute path of the canonical ``tasks/`` directory.
+
+    Resolves via ``task_workflow.tasks_dir()``, which goes through the
+    main-repo branch-guard. Exits non-zero with a one-line error message
+    on stderr if the resolver refuses (main worktree off `main`, detached
+    HEAD, etc.) — never leaks a raw traceback to the user.
+    """
+    try:
+        print(str(tasks_dir()))
+    except RuntimeError as e:
+        print(f"task.py tasks-dir: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_audit(args: argparse.Namespace) -> None:
+    problems = audit()
+    if not problems:
+        print("AUDIT PASS — registry and filesystem agree")
+        return
+    print(f"AUDIT FAIL — {len(problems)} problem(s):")
+    for p in problems:
+        print(f"  - {p}")
+    sys.exit(1)
+
+
+# ─── Argparse wiring ───────────────────────────────────────────────────────
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("view", help="show task summary + recent events")
+    p.add_argument("number", type=int)
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="emit full frontmatter + body + all events as JSON (for pipelines)",
+    )
+    p.add_argument(
+        "--rich",
+        action="store_true",
+        help=(
+            "terminal-friendly one-page summary (≤60 lines): status, "
+            "frontmatter, body excerpt, last 5 events, latest reviewer verdict"
+        ),
+    )
+    p.set_defaults(func=cmd_view)
+
+    # `new` is the preferred name; `create-experiment` is a sagan_state.py
+    # compatibility alias so agent specs that still spell it that way work.
+    for name in ("new", "create-experiment"):
+        p = sub.add_parser(name, help="create a new task")
+        p.add_argument(
+            "--kind",
+            required=False,
+            default="experiment",
+            choices=["experiment", "infra", "analysis", "survey"],
+        )
+        p.add_argument("--title", required=True)
+        body_group = p.add_mutually_exclusive_group()
+        body_group.add_argument("--body", help="body text directly")
+        body_group.add_argument("--body-file", help="path to body file")
+        p.add_argument("--parent", type=int, default=None, help="parent task id (optional)")
+        p.add_argument("--tag", action="append", default=[], help="tag (repeatable)")
+        p.add_argument("--status", default="proposed", choices=STATUSES)
+        p.add_argument(
+            "--goal",
+            default=None,
+            help=(
+                "one-sentence canonical Goal of the experiment. Honored only "
+                "when --kind=experiment (warning + ignore otherwise). When "
+                "set, writes frontmatter `goal:` AND injects a `## Goal` H2 "
+                "between H1 and any other H2. Optional at creation time; "
+                "enforced at /issue Step 0c for kind=experiment tasks."
+            ),
+        )
+        # Sagan-compatibility: accept --runpod-account but ignore it.
+        p.add_argument("--runpod-account", default=None, help="(ignored; Sagan compat)")
+        p.set_defaults(func=cmd_create)
+
+    p = sub.add_parser("set-status", help="move task to a new status (git mv + commit)")
+    p.add_argument("number", type=int)
+    # No argparse `choices=` here on purpose: cmd_set_status validates the
+    # value itself so it can emit a 'did you mean <closest>?' hint instead
+    # of argparse's bare 'invalid choice' dump (see _status_error_message).
+    p.add_argument("status", help="target status; one of: " + ", ".join(STATUSES))
+    p.add_argument("--note", default=None)
+    p.set_defaults(func=cmd_set_status)
+
+    for name in ("post-marker", "post-event"):
+        p = sub.add_parser(name, help="append an event to events.jsonl")
+        p.add_argument("number", type=int)
+        p.add_argument("marker", help="marker kind, e.g. epm:plan, epm:reviewer-verdict")
+        p.add_argument("--note", default=None)
+        p.add_argument("--version", type=int, default=1)
+        p.add_argument("--by", default="unknown")
+        p.set_defaults(func=cmd_post_event)
+
+    p = sub.add_parser("list-by-status", help="list tasks in a status (or all)")
+    p.add_argument("--status", default=None, choices=list(STATUSES))
+    p.add_argument("--limit", type=int, default=200)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list_by_status)
+
+    p = sub.add_parser(
+        "list-clean-results",
+        help="list every task with has_clean_result=true, newest first",
+    )
+    p.add_argument("--search", default=None, help="case-insensitive substring on title + body")
+    p.add_argument(
+        "--include-pending",
+        action="store_true",
+        help="also include has_clean_result=true tasks not yet promoted (pending classification)",
+    )
+    p.add_argument("--useful-only", action="store_true", help="drop not-useful rows")
+    p.add_argument("--limit", type=int, default=0, help="cap rows (0 = no cap)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list_clean_results)
+
+    p = sub.add_parser("list-markers", help="list events on a task")
+    p.add_argument("number", type=int)
+    p.add_argument("--prefix", default="epm:")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list_markers)
+
+    for name in ("latest-marker", "latest-event"):
+        p = sub.add_parser(name, help="show most recent event on a task")
+        p.add_argument("number", type=int)
+        p.add_argument("--prefix", default=None, help="restrict to events with this prefix")
+        p.set_defaults(func=cmd_latest_marker)
+
+    p = sub.add_parser(
+        "set-body",
+        help="replace body.md body content (frontmatter is preserved, NOT replaced)",
+        description=(
+            "Replace the body portion of body.md while preserving the existing "
+            "YAML frontmatter verbatim. The new content passed via --body, --file, "
+            "or stdin is written into the body region (after the closing `---` "
+            "line). Any leading YAML frontmatter block(s) in the new content are "
+            "STRIPPED before write — this prevents the duplicate-frontmatter trap "
+            "where callers pass a complete markdown document (frontmatter + body) "
+            "and end up with two `---...---` blocks in body.md (incident: task "
+            "#389, 2026-05-26). The strip is idempotent. If you need to change a "
+            "frontmatter field, use the dedicated mutators (`set-title`, "
+            "`set-clean-result`, `add-tag`, `remove-tag`, `set-goal`) — the "
+            "frontmatter inside the new content is discarded, not merged."
+        ),
+    )
+    p.add_argument("number", type=int)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument(
+        "--body", default=None, help="new body content as a string (excludes frontmatter)"
+    )
+    g.add_argument("--file", default=None, help="path to a file containing the new body content")
+    p.add_argument(
+        "--snapshot", action="store_true", help="save current body to original-body.md first"
+    )
+    p.add_argument(
+        "--allow-stub",
+        action="store_true",
+        help=(
+            "bypass the <500-char and literal-stub-token (placeholder / tbd / "
+            "todo / stub) checks. Defense-in-depth against the cache→body.md "
+            "silent-handoff failure (incident: task #385, 2026-05-25). Use only "
+            "when you genuinely intend to write a stub (e.g. creation-time "
+            "placeholder); the analyzer's clean-result handoff must NOT use this "
+            "flag."
+        ),
+    )
+    p.set_defaults(func=cmd_set_body)
+
+    p = sub.add_parser("set-title", help="update task title (frontmatter)")
+    p.add_argument("number", type=int)
+    p.add_argument("title")
+    p.set_defaults(func=cmd_set_title)
+
+    p = sub.add_parser(
+        "set-goal",
+        help="set / refine the canonical Goal of the experiment (frontmatter + `## Goal` H2)",
+        description=(
+            "Update the task's Goal-of-the-experiment field. Writes "
+            "frontmatter `goal:` AND ensures a `## Goal` H2 block is "
+            "present in body.md between H1 and any other H2. Emits an "
+            "`epm:goal-updated v1` marker with from/to/by fields. "
+            "Idempotent: identical re-application is a no-op. The "
+            "`--by` flag identifies which agent fired the update: "
+            "`user` (default; Step 0c or manual), `clarifier` (Step 1 "
+            "refinement gate), `planner` (/adversarial-planner Phase 1 "
+            "refinement gate). Critic / experiment-implementer / "
+            "analyzer / clean-result-critic / interpretation-critic / "
+            "follow-up-proposer MUST NOT call this command."
+        ),
+    )
+    p.add_argument("number", type=int)
+    p.add_argument("goal", help="one-sentence Goal of the experiment")
+    p.add_argument(
+        "--by",
+        default="user",
+        choices=["user", "clarifier", "planner"],
+        help="which agent is making the change (default: user)",
+    )
+    p.add_argument(
+        "--reason",
+        default=None,
+        help="optional free-form rationale; included verbatim in the marker note",
+    )
+    p.set_defaults(func=cmd_set_goal)
+
+    p = sub.add_parser(
+        "set-clean-result", help="flip has_clean_result=true (or false with --unset)"
+    )
+    p.add_argument("number", type=int)
+    p.add_argument("--unset", action="store_true")
+    p.set_defaults(func=cmd_set_clean_result)
+
+    p = sub.add_parser("add-tag", help="add a tag to frontmatter")
+    p.add_argument("number", type=int)
+    p.add_argument("tag")
+    p.set_defaults(func=cmd_add_tag)
+
+    p = sub.add_parser("remove-tag", help="remove a tag from frontmatter")
+    p.add_argument("number", type=int)
+    p.add_argument("tag")
+    p.set_defaults(func=cmd_remove_tag)
+
+    p = sub.add_parser("promote", help="USER-ONLY: awaiting_promotion → completed")
+    p.add_argument("number", type=int)
+    p.add_argument("verdict", choices=["useful", "not-useful"])
+    p.set_defaults(func=cmd_promote)
+
+    p = sub.add_parser("new-plan-version", help="append plans/v{next}.md")
+    p.add_argument("number", type=int)
+    p.add_argument("--file", default=None, help="path to plan markdown (else stdin)")
+    p.set_defaults(func=cmd_new_plan_version)
+
+    p = sub.add_parser("find", help="print absolute path of task N's folder")
+    p.add_argument("number", type=int)
+    p.set_defaults(func=cmd_find)
+
+    p = sub.add_parser(
+        "tasks-dir",
+        help="print absolute path of the canonical tasks/ directory in main repo",
+    )
+    p.set_defaults(func=cmd_tasks_dir)
+
+    p = sub.add_parser("audit", help="validate REGISTRY.json against filesystem")
+    p.set_defaults(func=cmd_audit)
+
+    args = parser.parse_args()
+    # The canonical resolver (task_workflow.repo_root) raises a loud, distinct
+    # RuntimeError for the non-routable states it still refuses: detached HEAD,
+    # missing `tasks/`, bare/submodule layouts, or a feature-branch primary with
+    # no local `main` to route through. (The common "primary parked on a real
+    # feature branch" case is auto-routed through a managed main-pinned worktree
+    # and does NOT raise.) Catch RuntimeError at the top-level dispatch so EVERY
+    # subcommand prints a clean one-line error to stderr and exits 1 instead of
+    # leaking a raw traceback. `cmd_tasks_dir` keeps its own catch as defense in
+    # depth; the message there is identical in shape.
+    try:
+        args.func(args)
+    except RuntimeError as e:
+        print(f"task.py {args.cmd}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

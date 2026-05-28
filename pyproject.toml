@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentic-research-workflow"
+version = "0.1.0"
+description = "A file-based, multi-agent task workflow for driving research projects with Claude Code: an adversarially-reviewed plan -> implement -> review -> write-up pipeline orchestrated over a local task state machine."
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.0,<3.0",
+    "pyyaml>=6.0,<7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.15.9",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not integration'"
+markers = [
+    "integration: end-to-end tests (deselected by default)",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["agentic_workflow*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "F",    # pyflakes (unused imports, variables)
+    "I",    # isort (import sorting)
+    "UP",   # pyupgrade (modernize syntax)
+    "B",    # flake8-bugbear (common bugs, mutable defaults, etc.)
+    "SIM",  # flake8-simplify (simplifiable code patterns)
+    "W",    # pycodestyle warnings
+    "RUF",  # ruff-specific rules
+]
+fixable = ["ALL"]
+unfixable = ["B"]  # bugbear fixes can change semantics
+
+[tool.ruff.lint.per-file-ignores]
+# These three helpers were copied verbatim from the source project. Their
+# pre-existing style nits — long docstring/comment lines, one ambiguous loop
+# variable, an intentional unicode glyph used inside a regex — are left as-is
+# to avoid touching working logic. Clean them up when you adapt the scripts.
+"scripts/audit_clean_results_body_discipline.py" = ["E501", "RUF001"]
+"scripts/gh_project.py" = ["E501", "E741", "SIM108"]
+"scripts/spawn_session.py" = ["E501"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.15.9",
+    "pytest>=8.0",
+]

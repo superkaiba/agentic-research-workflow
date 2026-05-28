@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual envs / tooling caches
+.venv/
+venv/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+
+# Node (only if you add a dashboard later)
+node_modules/
+
+# Local Claude Code working state (not part of the template)
+.claude/cache/
+.claude/worktrees/
+.claude/plans/*.html
+.claude/settings.local.json
+
+# Secrets / local env — NEVER commit
+.env
+.env.*
+*.key
+
+# OS
+.DS_Store
