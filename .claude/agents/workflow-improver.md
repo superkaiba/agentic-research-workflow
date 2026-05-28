@@ -125,7 +125,7 @@ The protocol's full scoping rules (when candidates are emitted, when the orchest
 
 ### Manual-spawn mode (legacy)
 
-When Thomas (or a session-level orchestrator) explicitly asks for a workflow improvement in plain English ("change X to do Y"), the orchestrator spawns you without a candidate block. The prompt has the same `## Request` / `## Context` / `## Success criteria` shape as before. Both modes share the rest of the execution protocol below.
+When the user (or a session-level orchestrator) explicitly asks for a workflow improvement in plain English ("change X to do Y"), the orchestrator spawns you without a candidate block. The prompt has the same `## Request` / `## Context` / `## Success criteria` shape as before. Both modes share the rest of the execution protocol below.
 
 ## Execution protocol
 

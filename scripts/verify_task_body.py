@@ -155,7 +155,7 @@ import yaml  # noqa: E402
 
 # ─── Spec constants ────────────────────────────────────────────────────────
 
-# `## Human TL;DR` is the FIRST required section — Thomas's own 1-3
+# `## Human TL;DR` is the FIRST required section — the user's own 1-3
 # sentence take, written in his voice. Analyzer creates it as a stub
 # when promoting the body; user fills it in before sending to mentor.
 # Must come before `## TL;DR` (the auto-generated structured one).

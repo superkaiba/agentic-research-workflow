@@ -10,7 +10,7 @@ The current task continues uninterrupted; the diff lands as
 
 Purpose: collapse the lag between "agent hits a workflow bug" and
 "workflow file gets fixed." Previously this lag was a daily / weekly
-cycle (`/daily`, `/weekly`, `retrospective`) or required Thomas to
+cycle (`/daily`, `/weekly`, `retrospective`) or required the user to
 notice the recurrence manually. Now it's same-turn.
 
 ## Workflow surface (what workflow-improver may touch)
@@ -189,8 +189,8 @@ The orchestrator MAY log the candidate but skip the spawn when:
   agent's pattern can be corrected.
 - The candidate's `proposed_change` requires a fundamental
   architectural decision (e.g. "rename a status enum", "remove the
-  Codex ensemble") — these warrant Thomas's explicit greenlight, not
-  background fix. Log the candidate; surface it to Thomas in the next
+  Codex ensemble") — these warrant the user's explicit greenlight, not
+  background fix. Log the candidate; surface it to the user in the next
   chat turn.
 
 ## Markers
