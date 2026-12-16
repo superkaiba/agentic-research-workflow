@@ -70,7 +70,7 @@ uv sync --extra dev          # or: pip install -e ".[dev]"
 git config user.name "You" && git config user.email "you@example.com"
 
 # 3. create and drive a task
-uv run python scripts/task.py new --kind task --title "First task" --goal "Prove the engine works"
+uv run python scripts/task.py new --kind experiment --title "First task" --goal "Prove the engine works"
 uv run python scripts/task.py list-by-status
 uv run python scripts/task.py post-marker 1 progress --note "did a thing"
 uv run python scripts/task.py set-status 1 planning
@@ -90,7 +90,7 @@ Open Claude Code in the repo. The agents in `.claude/agents/` and the skills in
 `.claude/skills/` are available immediately. `CLAUDE.md` is the operating manual
 the model reads on every session. Typical flow for a new piece of work:
 
-1. Create a task: `task.py new --kind task --title "..." --goal "..."`.
+1. Create a task: `task.py new --kind experiment --title "..." --goal "..."`.
 2. Plan it adversarially: `/adversarial-planner` (or build your own `/issue`-style
    orchestrator from the example).
 3. Approve the plan, implement with the `implementer` agent, review with
