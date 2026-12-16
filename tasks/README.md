@@ -23,5 +23,5 @@ cache; if it ever drifts from the filesystem, run `task.py audit`.
 This directory starts empty (just `REGISTRY.json`). Create your first task with:
 
 ```bash
-uv run python scripts/task.py new --kind task --title "..." --goal "..."
+uv run python scripts/task.py new --kind experiment --title "..." --goal "..."
 ```
